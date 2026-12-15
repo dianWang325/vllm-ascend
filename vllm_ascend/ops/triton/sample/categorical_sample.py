@@ -205,6 +205,8 @@ def _categorical_prepare_mass_kernel(
         "block_mass_stride",
         "fine_mass_stride_0",
         "fine_mass_stride_1",
+        "logits_cache_stride_0",
+        "logits_cache_stride_1",
         "logits_stride",
         "bias_stride",
         "num_tokens",
@@ -227,6 +229,9 @@ def _categorical_sample_kernel(
     fine_mass_ptr,
     fine_mass_stride_0,
     fine_mass_stride_1,
+    logits_cache_ptr,
+    logits_cache_stride_0,
+    logits_cache_stride_1,
     logits_ptr,
     logits_stride,
     bias_ptr,
@@ -253,6 +258,7 @@ def _categorical_sample_kernel(
     SCATTER_DTYPE: tl.constexpr,
     RANK: tl.constexpr,
     POSITION_OFFSET: tl.constexpr,
+    READ_FROM_CACHE: tl.constexpr = False,
 ):
     worker_id = tl.program_id(0).to(tl.int64)
     num_workers = tl.num_programs(0).to(tl.int64)
@@ -352,18 +358,29 @@ def _categorical_sample_kernel(
         token_ids = fine_base + fine_offsets
         token_mask = token_ids < vocab_size
         active_token_mask = token_mask & is_random & has_total_mass
-        logits = _load_logits(
-            logits_ptr,
-            logits_stride,
-            bias_ptr,
-            bias_stride,
-            token_idx,
-            token_ids,
-            active_token_mask,
-            MULTIPLIER,
-            SOFT_CAP,
-            SCATTER_DTYPE,
-        )
+        if READ_FROM_CACHE:
+            cache_col = 0
+            if draft_step_ptr is not None:
+                cache_col = tl.load(draft_step_ptr + token_idx) if PER_TOKEN_COL else tl.load(draft_step_ptr)
+            safe_req_idx = tl.where(is_valid_req, req_state_idx, 0)
+            logits = tl.load(
+                logits_cache_ptr + safe_req_idx * logits_cache_stride_0 + cache_col * logits_cache_stride_1 + token_ids,
+                mask=active_token_mask & is_valid_req,
+                other=float("-inf"),
+            ).to(tl.float32)
+        else:
+            logits = _load_logits(
+                logits_ptr,
+                logits_stride,
+                bias_ptr,
+                bias_stride,
+                token_idx,
+                token_ids,
+                active_token_mask,
+                MULTIPLIER,
+                SOFT_CAP,
+                SCATTER_DTYPE,
+            )
         if APPLY_TEMPERATURE:
             safe_temp = tl.where(is_random, temp, 1.0)
             logits = logits / safe_temp
@@ -514,6 +531,9 @@ def _categorical_sample(
         fine_mass,
         fine_mass.stride(0),
         fine_mass.stride(1),
+        None,
+        0,
+        0,
         logits,
         logits.stride(0),
         bias,
@@ -541,6 +561,91 @@ def _categorical_sample(
         RANK=markov_w1.shape[1] if markov_w1 is not None else 0,
         # DSpark passes the predicted position P. Its draw is keyed by P - 1.
         POSITION_OFFSET=-1 if dspark_step is not None else 0,
+        READ_FROM_CACHE=False,
+    )
+    return sampled
+
+
+def categorical_sample_from_prepared_mass(
+    *,
+    logits: torch.Tensor,
+    block_argmax_workspace: torch.Tensor,
+    block_max_workspace: torch.Tensor,
+    block_mass_workspace: torch.Tensor,
+    fine_mass: torch.Tensor,
+    expanded_idx_mapping: torch.Tensor,
+    temperature: torch.Tensor,
+    seed: torch.Tensor,
+    pos: torch.Tensor,
+    apply_temperature: bool,
+    is_drafting: bool,
+    logits_cache: torch.Tensor,
+    logits_cache_col: torch.Tensor | None,
+    dspark_step: DSparkStep | None = None,
+) -> torch.Tensor:
+    """Run Stage 2 sampling from precomputed hierarchical mass and `logits_cache`."""
+    if logits_cache_col is not None:
+        logits_cache_col = logits_cache_col.contiguous()
+
+    num_tokens, vocab_size = logits.shape
+    if num_tokens == 0:
+        return torch.empty(0, dtype=torch.int64, device=logits.device)
+
+    num_blocks = triton.cdiv(vocab_size, _COARSE_BLOCK_SIZE)
+    padded_num_blocks = triton.next_power_of_2(num_blocks)
+    if dspark_step is None:
+        sampled = torch.empty(num_tokens, dtype=torch.int64, device=logits.device)
+        markov_w1 = next_embed = None
+    else:
+        sampled, markov_w1, next_embed, _, _, _ = dspark_step
+    per_token_col = logits_cache_col is not None and logits_cache_col.dim() > 0
+
+    sample_workers = min(_get_vectorcore_num(), num_tokens)
+    _categorical_sample_kernel[(sample_workers,)](
+        sampled,
+        sampled.stride(0),
+        markov_w1,
+        next_embed,
+        next_embed.stride(0) if next_embed is not None else 0,
+        block_argmax_workspace,
+        block_argmax_workspace.stride(0),
+        block_max_workspace,
+        block_max_workspace.stride(0),
+        block_mass_workspace,
+        block_mass_workspace.stride(0),
+        fine_mass,
+        fine_mass.stride(0),
+        fine_mass.stride(1),
+        logits_cache,
+        logits_cache.stride(0),
+        logits_cache.stride(1),
+        logits,
+        logits.stride(0),
+        None,
+        0,
+        expanded_idx_mapping,
+        expanded_idx_mapping.stride(0),
+        seed,
+        logits_cache_col,
+        pos,
+        pos.stride(0),
+        temperature,
+        num_tokens,
+        vocab_size,
+        num_blocks,
+        COARSE_BLOCK_SIZE=_COARSE_BLOCK_SIZE,
+        FINE_BLOCK_SIZE=_FINE_BLOCK_SIZE,
+        NUM_FINE_BLOCKS=_NUM_FINE_BLOCKS,
+        PADDED_NUM_BLOCKS=padded_num_blocks,
+        APPLY_TEMPERATURE=apply_temperature,
+        IS_DRAFTING=is_drafting,
+        PER_TOKEN_COL=per_token_col,
+        MULTIPLIER=1.0,
+        SOFT_CAP=None,
+        SCATTER_DTYPE=None,
+        RANK=markov_w1.shape[1] if markov_w1 is not None else 0,
+        POSITION_OFFSET=-1 if dspark_step is not None else 0,
+        READ_FROM_CACHE=True,
     )
     return sampled
 

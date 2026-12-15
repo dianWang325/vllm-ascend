@@ -55,7 +55,7 @@
 
 ## Origin and Differences
 
-The fused DSpark loop uses the standard non-recurrent Markov head for full-vocabulary probabilistic drafting. It retains the model's bias GEMM. A step receives the predicted position `P` and keys its draw by `P - 1`. Ordinary callers still supply the RNG position directly. Both paths accept strided position and request-index columns.
+The fused DSpark loop uses the standard non-recurrent Markov head for full-vocabulary probabilistic drafting. On Atlas A2/A3 (or when below `VLLM_ASCEND_DSPARK_CV_MIN_TOKENS`), it retains the model's bias GEMM; on Ascend 950 with TileLang available and an unquantized `markov_w2`, `dspark_markov_prepare` fuses the bias GEMM and Stage 1 mass preparation in a Cube/Vector pipeline and hands off to `categorical_sample_from_prepared_mass` (`READ_FROM_CACHE=True`), reloading only the winning 1024-element fine block directly from `logits_cache`. A step receives the predicted position `P` and keys its draw by `P - 1`. Ordinary callers still supply the RNG position directly. Both paths accept strided position and request-index columns.
 
 The first embedding comes from the anchor. With adaptive verification and a trained confidence head, the persistent buffer has shape `[requests, steps, rank]`. Its flattened view feeds the confidence head in request order. Otherwise all steps reuse one slot per request. Reduced vocabularies, non-identity maps, watermarking, recurrent heads, online acceptance estimation and custom transforms without declared parameters retain upstream sampling.
 

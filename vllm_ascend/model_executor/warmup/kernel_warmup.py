@@ -220,6 +220,12 @@ def kernel_warmup(worker: NPUWorker) -> None:
 
         _register_dcp_warmup(worker)
         dspark_registered = _register_dspark_swa_indices_warmup(worker)
+    if HAS_TILELANG:
+        speculator = getattr(worker.model_runner, "speculator", None) or getattr(worker.model_runner, "drafter", None)
+        tl_sampler = getattr(speculator, "_tilelang_markov_sampler", None)
+        if tl_sampler is not None:
+            with registry.activate():
+                tl_sampler.register_warmup()
     pruned = _prune_unlaunchable_registrations(registry)
     if dspark_registered or pruned:
         logger.info(
