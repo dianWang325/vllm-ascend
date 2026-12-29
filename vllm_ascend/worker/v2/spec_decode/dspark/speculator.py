@@ -25,6 +25,7 @@ from vllm.config import VllmConfig, get_layers_from_vllm_config, set_current_vll
 from vllm.config.compilation import CUDAGraphMode
 from vllm.distributed import get_dcp_group
 from vllm.model_executor.layers.attention_layer_base import AttentionLayerBase
+from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
 from vllm.v1.attention.backend import AttentionBackend
 from vllm.v1.worker.gpu.cudagraph_utils import BatchExecutionDescriptor
 from vllm.v1.worker.gpu.input_batch import InputBatch
@@ -38,6 +39,14 @@ from vllm_ascend.distributed.kv_transfer.kv_p2p.sfa_pd_rd2h.dspark_context impor
     DSparkContextChunk,
     initialize_draft_context_chunk,
 )
+from vllm_ascend.ops.tilelang.dspark_markov_prepare import (
+    FINE_BLOCK_SIZE,
+    MAX_SUPPORTED_RANK,
+    DSparkTileLangMarkovSampler,
+    align_embed_rows,
+    tilelang_dspark_cv_available,
+)
+from vllm_ascend.ops.triton.spec_decode.dspark_markov_sample import DSparkStep, dspark_markov_sample
 from vllm_ascend.utils import embedding_tp_enable, lmhead_tp_enable, lmhead_tp_max_num_logits
 from vllm_ascend.worker.dcp_utils import DCPManager
 from vllm_ascend.worker.v2.attn_utils import (
@@ -61,8 +70,8 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
     # DSpark samples via compute_draft_logits and never calls sample_draft, so
     # the mixin's speculator-level logits hook is not used; load_draft_model
     # wraps the draft model's compute_draft_logits to pad the LM-head input to
-    # the group-agreed capacity and trim the logits back (no _sample_sequential
-    # override, upstream sampling logic untouched).
+    # the group-agreed capacity and trim the logits back. The upstream
+    # _sample_sequential still owns the LM head and Markov chain dispatch.
     _lmhead_tp_sample_draft_supported = True
 
     def supports_batch_sharded_draft_logits(self) -> bool:
@@ -110,8 +119,196 @@ class AscendDSparkSpeculator(LmheadTPDraftSamplingMixin, DSparkSpeculator):
             model.configure_target_aux_hidden_capture(target_model)
 
         self._lmhead_tp_wrap_draft_logits(model)
+        self._init_markov_sampling(model)
 
         return model
+
+    def _init_markov_sampling(self, model: torch.nn.Module) -> None:
+        """Reserve embedding storage for full-vocabulary probabilistic drafting."""
+        self._markov_embeds: torch.Tensor | None = None
+        self._tilelang_markov_sampler: DSparkTileLangMarkovSampler | None = None
+        head = getattr(getattr(model, "model", None), "markov_head", None)
+        # A custom head may do more than a direct lookup in markov_w1.
+        if (
+            type(head) is not DSparkMarkovHead
+            or not self.use_draft_logits
+            or self._draft_topk is not None
+            or self.draft_watermarker is not None
+            or self.use_acceptance_estimator
+            or getattr(model, "has_recurrent_markov_head", False)
+        ):
+            return
+
+        self._output_transform: tuple[float, float | None] = (1.0, None)
+        if hasattr(model, "apply_output_logit_transform"):
+            params = getattr(model, "output_logit_transform_params", None)
+            if params is None:
+                return
+            self._output_transform = params()
+
+        # Muse Spark can carry an explicit all-zero offset map. Check it once
+        # during loading, never during capture or decoding.
+        d2t = model.draft_id_to_target_id
+        if d2t is not None and (d2t.numel() != self.vocab_size or bool(d2t.any())):
+            return
+        w1 = head.markov_w1.weight
+        if w1.shape[0] < self.vocab_size or not w1.is_contiguous():
+            return
+        # Pad row capacity to TILE_M so the optional A5 TileLang Cube DMA reads
+        # full tiles without out-of-bounds accesses on partial batches.
+        embed_capacity = align_embed_rows(self.max_num_reqs)
+        # Each step consumes the previous embedding before overwriting it.
+        # Only the confidence head needs to retain every step in request order.
+        slots = self.num_speculative_steps if self.use_confidence_head else 1
+        self._markov_embeds = w1.new_empty(embed_capacity, slots, w1.shape[1]).expand(
+            -1, self.num_speculative_steps, -1
+        )
+        self._init_tilelang_markov_sampler(model, head, w1)
+
+    def _init_tilelang_markov_sampler(
+        self,
+        model: torch.nn.Module,
+        head: DSparkMarkovHead,
+        w1: torch.Tensor,
+    ) -> None:
+        """Initialize the optional Ascend 950 TileLang Cube/Vector prepare sampler."""
+        if self.use_fp64_gumbel or not tilelang_dspark_cv_available():
+            return
+        rank = w1.shape[1]
+        if (
+            self.vocab_size < FINE_BLOCK_SIZE
+            or rank <= 0
+            or rank > MAX_SUPPORTED_RANK
+            or rank % 16 != 0
+            or w1.dtype not in (torch.float16, torch.bfloat16)
+        ):
+            return
+        w2_module = getattr(head, "markov_w2", None)
+        w2 = getattr(w2_module, "weight", None)
+        if (
+            w2 is None
+            or getattr(w2_module, "bias", None) is not None
+            or w2.ndim != 2
+            or w2.shape[0] < self.vocab_size
+            or w2.shape[1] != rank
+            or not w2.is_contiguous()
+            or w2.dtype != w1.dtype
+            or w2.device != w1.device
+        ):
+            return
+        quant_method = getattr(w2_module, "quant_method", None)
+        if quant_method is not None and type(quant_method).__name__ != "UnquantizedEmbeddingMethod":
+            return
+        logits_processor = getattr(model, "logits_processor", None)
+        if logits_processor is not None:
+            if getattr(logits_processor, "head_dtype", None) not in (None, w2.dtype):
+                return
+            if getattr(logits_processor, "soft_cap", None) is not None:
+                return
+            bias_scale = float(getattr(logits_processor, "scale", 1.0))
+        else:
+            bias_scale = 1.0
+
+        scatter_dtype = self._draft_scatter_buf.dtype if self._draft_scatter_buf is not None else None
+        if hasattr(self, "draft_logits_spec") and hasattr(self, "vllm_config"):
+            cache_dtype = self.draft_logits_spec(self.vllm_config)[0]
+        elif getattr(self, "draft_logits", None) is not None:
+            cache_dtype = self.draft_logits.values.dtype
+        else:
+            cache_dtype = w1.dtype
+
+        sampler = DSparkTileLangMarkovSampler(
+            max_num_reqs=self.max_num_reqs,
+            vocab_size=self.vocab_size,
+            rank=rank,
+            embed_dtype=w2.dtype,
+            logits_dtype=w2.dtype,
+            cache_dtype=cache_dtype,
+            device=w1.device,
+            bias_scale=bias_scale,
+            output_multiplier=self._output_transform[0],
+            soft_cap=self._output_transform[1],
+            scatter_dtype=scatter_dtype,
+            apply_temperature=True,
+        )
+        if not sampler.cache_holds_exact_pre_temp_logits(w2.dtype, cache_dtype):
+            return
+        sampler.register_warmup()
+        self._tilelang_markov_sampler = sampler
+
+    def _sample_markov_chain(
+        self,
+        base_logits: torch.Tensor,
+        hidden: torch.Tensor,
+        prev: torch.Tensor,
+        idx_map: torch.Tensor,
+        sample_pos: torch.Tensor,
+        out_tokens: torch.Tensor,
+        *,
+        prev_indices: torch.Tensor | None = None,
+    ) -> torch.Tensor | None:
+        """Keep the model's bias GEMM with fused DSpark sampling or run A5 TileLang CV prepare."""
+        rows, steps, vocab = base_logits.shape
+        if self._markov_embeds is None or vocab != self.vocab_size:
+            # v0.34 already gathers anchors and has no prev_indices argument.
+            return super()._sample_markov_chain(
+                base_logits,
+                hidden,
+                prev,
+                idx_map,
+                sample_pos,
+                out_tokens,
+                **({"prev_indices": prev_indices} if prev_indices is not None else {}),
+            )
+
+        w1 = self.model.model.markov_head.markov_w1.weight
+        embeds = self._markov_embeds[:rows]
+        anchors = prev if prev_indices is None else prev[prev_indices]
+        torch.index_select(w1, 0, anchors, out=embeds[:, 0])
+        scatter_dtype = self._draft_scatter_buf.dtype if self._draft_scatter_buf is not None else None
+        assert self.draft_logits is not None
+        tl_sampler = getattr(self, "_tilelang_markov_sampler", None)
+        w2 = self.model.model.markov_head.markov_w2.weight if tl_sampler is not None else None
+        for i in range(steps):
+            next_embed = embeds[:, i + 1] if i + 1 < steps else None
+            step_desc = DSparkStep(out_tokens[:, i], w1, next_embed, *self._output_transform, scatter_dtype)
+            if (
+                tl_sampler is not None
+                and w2 is not None
+                and tl_sampler.prepare_and_sample(
+                    embed_storage=self._markov_embeds[:, i],
+                    w2=w2,
+                    base_logits=base_logits[:, i],
+                    idx_mapping=idx_map[:, i],
+                    temperature=self.temperature,
+                    seeds=self.seeds,
+                    sample_pos=sample_pos[:, i],
+                    logits_cache=self.draft_logits.values,
+                    cache_col=self._step_cols[i],
+                    use_fp64=self.use_fp64_gumbel,
+                    dspark_step=step_desc,
+                )
+            ):
+                continue
+            bias = self.model.markov_bias(embeds[:, i])
+            dspark_markov_sample(
+                base_logits[:, i],
+                bias,
+                idx_map[:, i],
+                self.temperature,
+                self.seeds,
+                sample_pos[:, i],
+                apply_temperature=True,
+                is_drafting=True,
+                logits_cache=self.draft_logits.values,
+                logits_cache_col=self._step_cols[i],
+                use_fp64=self.use_fp64_gumbel,
+                dspark_step=step_desc,
+            )
+
+        if not self.use_confidence_head:
+            return None
+        return self.model.compute_confidence(hidden, embeds.flatten(0, 1)).view(out_tokens.shape)
 
     def _lmhead_tp_wrap_draft_logits(self, model: torch.nn.Module) -> None:
         """Pad/trim the DSpark draft LM head around its collectives.

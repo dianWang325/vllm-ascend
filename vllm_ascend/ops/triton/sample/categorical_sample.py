@@ -41,6 +41,217 @@ def _get_vectorcore_num() -> int:
         return int(get_vectorcore_num())
 
 
+@triton.jit
+def _reduce_coarse_block_mass(
+    logits,
+    mask,
+    temp,
+    FINE_BLOCK_SIZE: tl.constexpr,
+    NUM_FINE_BLOCKS: tl.constexpr,
+    APPLY_TEMPERATURE: tl.constexpr,
+):
+    """Reduce one coarse block of FP32 pre-temperature logits into hierarchical stats."""
+    is_random = temp != 0.0
+    if APPLY_TEMPERATURE:
+        safe_temp = tl.where(is_random, temp, 1.0)
+        logits = logits / safe_temp
+
+    block_max, block_argmax = tl.max(logits, axis=0, return_indices=True)
+    has_mass = block_max > float("-inf")
+    safe_block_max = tl.where(has_mass, block_max, 0.0)
+
+    weights = tl.where(mask & is_random & has_mass, tl.exp(logits - safe_block_max), 0.0)
+    weights_2d = tl.reshape(weights, (NUM_FINE_BLOCKS, FINE_BLOCK_SIZE))
+    fine_mass_values = tl.sum(weights_2d, axis=1)
+    return block_max, block_argmax, fine_mass_values
+
+
+@triton.jit
+def _draw_categorical_uniform(
+    seed,
+    position,
+    step_ptr,
+    token_idx,
+    IS_DRAFTING: tl.constexpr,
+    PER_TOKEN_COL: tl.constexpr,
+):
+    """Stateless uniform draw in [0, 1) keyed by request seed, position, and draft step."""
+    if IS_DRAFTING:
+        DRAFT_NOISE_SALT: tl.constexpr = 1 << 30
+        position += DRAFT_NOISE_SALT
+        if step_ptr is not None:
+            step = tl.load(step_ptr + token_idx) if PER_TOKEN_COL else tl.load(step_ptr)
+            seed = spec_step_seed(seed, step)
+    return tl.max(
+        tl.rand(tl.randint(seed, position), tl.arange(0, 1)).to(tl.float32),
+        axis=0,
+    )
+
+
+@triton.jit
+def _select_coarse_block(
+    block_max,
+    stored_mass,
+    block_ids,
+    valid_block_mask,
+    is_random,
+    seed,
+    position,
+    step_ptr,
+    token_idx,
+    NUM_BLOCKS: tl.constexpr,
+    IS_DRAFTING: tl.constexpr,
+    PER_TOKEN_COL: tl.constexpr,
+):
+    """Select the winning coarse block and propagate the residual mass threshold."""
+    global_max = tl.max(
+        tl.where(valid_block_mask & is_random, block_max, float("-inf")),
+        axis=0,
+    )
+    safe_global_max = tl.where(global_max > float("-inf"), global_max, 0.0)
+    block_mass = stored_mass * tl.exp(block_max - safe_global_max)
+    block_mass = tl.where(valid_block_mask & is_random, block_mass, 0.0)
+    total_mass = tl.sum(block_mass, axis=0)
+    has_total_mass = total_mass > 0.0
+
+    uniform = _draw_categorical_uniform(
+        seed,
+        position,
+        step_ptr,
+        token_idx,
+        IS_DRAFTING=IS_DRAFTING,
+        PER_TOKEN_COL=PER_TOKEN_COL,
+    )
+    threshold = uniform * total_mass
+
+    block_prefix = tl.cumsum(block_mass, axis=0)
+    candidate_blocks = tl.where(
+        (block_prefix > threshold) & valid_block_mask & has_total_mass,
+        block_ids,
+        NUM_BLOCKS,
+    )
+    # The first strict crossing at each level has positive mass (a
+    # zero-mass prefix cannot cross before its predecessor), but FP32
+    # rounding of the residual threshold can erase the final crossing
+    # when uniform ~ 1. Fall back to the last positive-mass candidate rather
+    # than the last valid one, so the sampled id stays in-support and
+    # in-vocabulary even when no prefix strictly crosses.
+    min_cand_block = tl.min(candidate_blocks, axis=0)
+    fallback_block = tl.max(
+        tl.where(valid_block_mask & (block_mass > 0.0), block_ids, 0),
+        axis=0,
+    )
+    selected_block = tl.where(min_cand_block < NUM_BLOCKS, min_cand_block, fallback_block)
+    prefix_before_block = tl.sum(
+        tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0),
+        axis=0,
+    )
+    block_threshold = tl.maximum(threshold - prefix_before_block, 0.0)
+    return selected_block, block_threshold, safe_global_max, has_total_mass
+
+
+@triton.jit
+def _select_fine_block(
+    stored_fine_mass,
+    selected_block_max,
+    safe_global_max,
+    block_threshold,
+    is_random,
+    has_total_mass,
+    NUM_FINE_BLOCKS: tl.constexpr,
+):
+    """Select the winning 1K fine block inside the winning 8K coarse block."""
+    fine_block_ids = tl.arange(0, NUM_FINE_BLOCKS)
+    block_scale = tl.exp(selected_block_max - safe_global_max)
+    fine_mass_values = tl.where(
+        is_random & has_total_mass,
+        stored_fine_mass * block_scale,
+        0.0,
+    )
+    fine_prefix = tl.cumsum(fine_mass_values, axis=0)
+    candidate_fine_blocks = tl.where(
+        (fine_prefix > block_threshold) & is_random & has_total_mass,
+        fine_block_ids,
+        NUM_FINE_BLOCKS,
+    )
+    min_cand_fine = tl.min(candidate_fine_blocks, axis=0)
+    fallback_fine = tl.max(
+        tl.where(fine_mass_values > 0.0, fine_block_ids, 0),
+        axis=0,
+    )
+    selected_fine_block = tl.where(min_cand_fine < NUM_FINE_BLOCKS, min_cand_fine, fallback_fine)
+    prefix_before_fine = tl.sum(
+        tl.where(fine_block_ids < selected_fine_block, fine_mass_values, 0.0),
+        axis=0,
+    )
+    token_threshold = tl.maximum(block_threshold - prefix_before_fine, 0.0)
+    return selected_fine_block, token_threshold
+
+
+@triton.jit
+def _select_token_from_fine_logits(
+    logits,
+    fine_base,
+    fine_offsets,
+    token_mask,
+    active_token_mask,
+    temp,
+    is_random,
+    has_total_mass,
+    safe_global_max,
+    token_threshold,
+    greedy_token,
+    vocab_size,
+    NUM_SUB_BLOCKS: tl.constexpr,
+    SUB_BLOCK_SIZE: tl.constexpr,
+    APPLY_TEMPERATURE: tl.constexpr,
+):
+    """Select the final token id from the reloaded 1K fine block via 8x128 two-level scan."""
+    if APPLY_TEMPERATURE:
+        safe_temp = tl.where(is_random, temp, 1.0)
+        logits = logits / safe_temp
+
+    token_mass = tl.where(
+        active_token_mask,
+        tl.exp(logits - safe_global_max),
+        0.0,
+    )
+    fallback_offset = tl.max(
+        tl.where(token_mask & (token_mass > 0.0), fine_offsets, 0),
+        axis=0,
+    )
+    # Two-level crossing search; see NUM_SUB_BLOCKS. FP32 residual
+    # rounding can erase the final strict lane crossing when uniform ~ 1;
+    # the lane-level fallback below then returns the last positive-mass
+    # offset instead of an out-of-vocabulary id such as 7 * 128 + 128.
+    mass_2d = tl.reshape(token_mass, (NUM_SUB_BLOCKS, SUB_BLOCK_SIZE))
+    sub_mass = tl.sum(mass_2d, axis=1)
+    sub_ids = tl.arange(0, NUM_SUB_BLOCKS)
+    sub_prefix = tl.cumsum(sub_mass, axis=0)
+    candidate_sub = tl.where(sub_prefix > token_threshold, sub_ids, NUM_SUB_BLOCKS)
+    selected_sub = tl.minimum(tl.min(candidate_sub, axis=0), NUM_SUB_BLOCKS - 1)
+    prefix_before_sub = tl.sum(tl.where(sub_ids < selected_sub, sub_mass, 0.0), axis=0)
+    sub_threshold = tl.maximum(token_threshold - prefix_before_sub, 0.0)
+    sub_token_mass = tl.sum(tl.where(sub_ids[:, None] == selected_sub, mass_2d, 0.0), axis=0)
+    sub_lane_prefix = tl.cumsum(sub_token_mass, axis=0)
+    lane_ids = tl.arange(0, SUB_BLOCK_SIZE)
+    selected_lane = tl.min(
+        tl.where(sub_lane_prefix > sub_threshold, lane_ids, SUB_BLOCK_SIZE),
+        axis=0,
+    )
+    # The fallback test stays at lane level, as in the original flat
+    # scan: a sub-block-level test would miss the case where the winning
+    # sub-block has no strict lane crossing.
+    selected_offset = tl.where(
+        selected_lane < SUB_BLOCK_SIZE,
+        selected_sub * SUB_BLOCK_SIZE + selected_lane,
+        fallback_offset,
+    )
+    categorical_token = tl.minimum(fine_base + selected_offset, vocab_size - 1)
+    categorical_token = tl.where(has_total_mass, categorical_token, greedy_token)
+    return tl.where(is_random, categorical_token, greedy_token)
+
+
 # Stage 1: scan logits and build hierarchical probability-mass metadata.
 # Stage 2: select coarse/fine blocks from metadata and sample one token.
 @triton.jit(
@@ -124,16 +335,14 @@ def _categorical_prepare_mass_kernel(
                 mask=mask & is_valid_req,
             )
 
-        if temp != 0.0 and APPLY_TEMPERATURE:
-            logits = logits / temp
-
-        block_max, block_argmax = tl.max(logits, axis=0, return_indices=True)
-        has_mass = block_max > float("-inf")
-        safe_block_max = tl.where(has_mass, block_max, 0.0)
-
-        weights = tl.where(mask & (temp != 0.0) & has_mass, tl.exp(logits - safe_block_max), 0.0)
-        weights_2d = tl.reshape(weights, (NUM_FINE_BLOCKS, FINE_BLOCK_SIZE))
-        fine_mass_values = tl.sum(weights_2d, axis=1)
+        block_max, block_argmax, fine_mass_values = _reduce_coarse_block_mass(
+            logits,
+            mask,
+            temp,
+            FINE_BLOCK_SIZE=FINE_BLOCK_SIZE,
+            NUM_FINE_BLOCKS=NUM_FINE_BLOCKS,
+            APPLY_TEMPERATURE=APPLY_TEMPERATURE,
+        )
         block_mass = tl.sum(fine_mass_values, axis=0)
 
         tl.store(
@@ -221,53 +430,22 @@ def _categorical_sample_kernel(
             mask=valid_block_mask & is_random,
             other=0.0,
         ).to(tl.float32)
-        global_max = tl.max(
-            tl.where(valid_block_mask & is_random, block_max, float("-inf")),
-            axis=0,
-        )
-        safe_global_max = tl.where(global_max > float("-inf"), global_max, 0.0)
-        block_mass = stored_mass * tl.exp(block_max - safe_global_max)
-        block_mass = tl.where(valid_block_mask & is_random, block_mass, 0.0)
-        total_mass = tl.sum(block_mass, axis=0)
-        has_total_mass = total_mass > 0.0
-
         seed = tl.load(seeds_ptr + req_state_idx, mask=is_valid_req & is_random, other=0)
         position = tl.load(pos_ptr + token_idx).to(tl.int32)
-        if IS_DRAFTING:
-            DRAFT_NOISE_SALT: tl.constexpr = 1 << 30
-            position += DRAFT_NOISE_SALT
-            if draft_step_ptr is not None:
-                step = tl.load(draft_step_ptr + token_idx) if PER_TOKEN_COL else tl.load(draft_step_ptr)
-                seed = spec_step_seed(seed, step)
-        uniform = tl.max(
-            tl.rand(tl.randint(seed, position), tl.arange(0, 1)).to(tl.float32),
-            axis=0,
-        )
-        threshold = uniform * total_mass
-
-        block_prefix = tl.cumsum(block_mass, axis=0)
-        candidate_blocks = tl.where(
-            (block_prefix > threshold) & valid_block_mask & has_total_mass,
+        selected_block, block_threshold, safe_global_max, has_total_mass = _select_coarse_block(
+            block_max,
+            stored_mass,
             block_ids,
-            PADDED_NUM_BLOCKS,
+            valid_block_mask,
+            is_random,
+            seed,
+            position,
+            draft_step_ptr,
+            token_idx,
+            NUM_BLOCKS=PADDED_NUM_BLOCKS,
+            IS_DRAFTING=IS_DRAFTING,
+            PER_TOKEN_COL=PER_TOKEN_COL,
         )
-        # The first strict crossing at each level has positive mass (a
-        # zero-mass prefix cannot cross before its predecessor), but FP32
-        # rounding of the residual threshold can erase the final crossing
-        # when uniform ~ 1. Fall back to the last positive-mass candidate rather
-        # than the last valid one, so the sampled id stays in-support and
-        # in-vocabulary even when no prefix strictly crosses.
-        min_cand_block = tl.min(candidate_blocks, axis=0)
-        fallback_block = tl.max(
-            tl.where(valid_block_mask & (block_mass > 0.0), block_ids, 0),
-            axis=0,
-        )
-        selected_block = tl.where(min_cand_block < PADDED_NUM_BLOCKS, min_cand_block, fallback_block)
-        prefix_before_block = tl.sum(
-            tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0),
-            axis=0,
-        )
-        block_threshold = tl.maximum(threshold - prefix_before_block, 0.0)
 
         # Use prepared 1K fine-block masses to avoid rescanning the selected 8K block.
         fine_block_ids = tl.arange(0, NUM_FINE_BLOCKS)
@@ -277,29 +455,15 @@ def _categorical_sample_kernel(
             other=0.0,
         ).to(tl.float32)
         selected_block_max = tl.load(block_max_ptr + token_idx * block_max_stride + selected_block).to(tl.float32)
-        block_scale = tl.exp(selected_block_max - safe_global_max)
-        fine_mass_values = tl.where(
-            is_random & has_total_mass,
-            stored_fine_mass * block_scale,
-            0.0,
+        selected_fine_block, token_threshold = _select_fine_block(
+            stored_fine_mass,
+            selected_block_max,
+            safe_global_max,
+            block_threshold,
+            is_random,
+            has_total_mass,
+            NUM_FINE_BLOCKS=NUM_FINE_BLOCKS,
         )
-        fine_prefix = tl.cumsum(fine_mass_values, axis=0)
-        candidate_fine_blocks = tl.where(
-            (fine_prefix > block_threshold) & is_random & has_total_mass,
-            fine_block_ids,
-            NUM_FINE_BLOCKS,
-        )
-        min_cand_fine = tl.min(candidate_fine_blocks, axis=0)
-        fallback_fine = tl.max(
-            tl.where(fine_mass_values > 0.0, fine_block_ids, 0),
-            axis=0,
-        )
-        selected_fine_block = tl.where(min_cand_fine < NUM_FINE_BLOCKS, min_cand_fine, fallback_fine)
-        prefix_before_fine = tl.sum(
-            tl.where(fine_block_ids < selected_fine_block, fine_mass_values, 0.0),
-            axis=0,
-        )
-        token_threshold = tl.maximum(block_threshold - prefix_before_fine, 0.0)
 
         fine_offsets = tl.arange(0, FINE_BLOCK_SIZE)
         fine_base = selected_block * COARSE_BLOCK_SIZE + selected_fine_block * FINE_BLOCK_SIZE
@@ -309,49 +473,23 @@ def _categorical_sample_kernel(
         logits = tl.load(
             logits_ptr + token_idx * logits_stride + token_ids, mask=active_token_mask, other=float("-inf")
         ).to(tl.float32)
-        if APPLY_TEMPERATURE:
-            safe_temp = tl.where(is_random, temp, 1.0)
-            logits = logits / safe_temp
-
-        token_mass = tl.where(
+        sampled_token = _select_token_from_fine_logits(
+            logits,
+            fine_base,
+            fine_offsets,
+            token_mask,
             active_token_mask,
-            tl.exp(logits - safe_global_max),
-            0.0,
+            temp,
+            is_random,
+            has_total_mass,
+            safe_global_max,
+            token_threshold,
+            greedy_token,
+            vocab_size,
+            NUM_SUB_BLOCKS=NUM_SUB_BLOCKS,
+            SUB_BLOCK_SIZE=SUB_BLOCK_SIZE,
+            APPLY_TEMPERATURE=APPLY_TEMPERATURE,
         )
-        fallback_offset = tl.max(
-            tl.where(token_mask & (token_mass > 0.0), fine_offsets, 0),
-            axis=0,
-        )
-        # Two-level crossing search; see NUM_SUB_BLOCKS. FP32 residual
-        # rounding can erase the final strict lane crossing when uniform ~ 1;
-        # the lane-level fallback below then returns the last positive-mass
-        # offset instead of an out-of-vocabulary id such as 7 * 128 + 128.
-        mass_2d = tl.reshape(token_mass, (NUM_SUB_BLOCKS, SUB_BLOCK_SIZE))
-        sub_mass = tl.sum(mass_2d, axis=1)
-        sub_ids = tl.arange(0, NUM_SUB_BLOCKS)
-        sub_prefix = tl.cumsum(sub_mass, axis=0)
-        candidate_sub = tl.where(sub_prefix > token_threshold, sub_ids, NUM_SUB_BLOCKS)
-        selected_sub = tl.minimum(tl.min(candidate_sub, axis=0), NUM_SUB_BLOCKS - 1)
-        prefix_before_sub = tl.sum(tl.where(sub_ids < selected_sub, sub_mass, 0.0), axis=0)
-        sub_threshold = tl.maximum(token_threshold - prefix_before_sub, 0.0)
-        sub_token_mass = tl.sum(tl.where(sub_ids[:, None] == selected_sub, mass_2d, 0.0), axis=0)
-        sub_lane_prefix = tl.cumsum(sub_token_mass, axis=0)
-        lane_ids = tl.arange(0, SUB_BLOCK_SIZE)
-        selected_lane = tl.min(
-            tl.where(sub_lane_prefix > sub_threshold, lane_ids, SUB_BLOCK_SIZE),
-            axis=0,
-        )
-        # The fallback test stays at lane level, as in the original flat
-        # scan: a sub-block-level test would miss the case where the winning
-        # sub-block has no strict lane crossing.
-        selected_offset = tl.where(
-            selected_lane < SUB_BLOCK_SIZE,
-            selected_sub * SUB_BLOCK_SIZE + selected_lane,
-            fallback_offset,
-        )
-        categorical_token = tl.minimum(fine_base + selected_offset, vocab_size - 1)
-        categorical_token = tl.where(has_total_mass, categorical_token, greedy_token)
-        sampled_token = tl.where(is_random, categorical_token, greedy_token)
         tl.store(sampled_ptr + token_idx, sampled_token)
 
 
@@ -404,7 +542,6 @@ def _fused_sample_kernel(
     num_blocks_i64 = num_blocks.to(tl.int64)
     block_ids = tl.arange(0, NUM_BLOCKS)
     valid_block_mask = block_ids < num_blocks_i64
-    fine_block_ids = tl.arange(0, NUM_FINE_BLOCKS)
 
     for token_idx in tl.range(tl.program_id(0).to(tl.int64), num_tokens_i64, num_programs):
         req_state_idx = tl.load(expanded_idx_mapping_ptr + token_idx).to(tl.int64)
@@ -451,16 +588,14 @@ def _fused_sample_kernel(
                     mask=mask & is_valid_req,
                 )
 
-            if APPLY_TEMPERATURE:
-                safe_temp = tl.where(is_random, temp, 1.0)
-                logits = logits / safe_temp
-
-            block_max, block_argmax = tl.max(logits, axis=0, return_indices=True)
-            has_mass = block_max > float("-inf")
-            safe_block_max = tl.where(has_mass, block_max, 0.0)
-            weights = tl.where(mask & is_random & has_mass, tl.exp(logits - safe_block_max), 0.0)
-            weights_2d = tl.reshape(weights, (NUM_FINE_BLOCKS, FINE_BLOCK_SIZE))
-            fine_mass_values = tl.sum(weights_2d, axis=1)
+            block_max, block_argmax, fine_mass_values = _reduce_coarse_block_mass(
+                logits,
+                mask,
+                temp,
+                FINE_BLOCK_SIZE=FINE_BLOCK_SIZE,
+                NUM_FINE_BLOCKS=NUM_FINE_BLOCKS,
+                APPLY_TEMPERATURE=APPLY_TEMPERATURE,
+            )
             sel = block_ids == b
             block_max_v = tl.where(sel, block_max, block_max_v)
             block_argmax_v = tl.where(sel, (base + block_argmax).to(tl.int64), block_argmax_v)
@@ -473,77 +608,39 @@ def _fused_sample_kernel(
         greedy_token = tl.sum(tl.where(block_ids == greedy_block, block_argmax_v, 0), axis=0)
 
         stored_mass = tl.where(valid_block_mask & is_random, block_mass_v, 0.0)
-        global_max = tl.max(
-            tl.where(valid_block_mask & is_random, block_max_v, float("-inf")),
-            axis=0,
-        )
-        safe_global_max = tl.where(global_max > float("-inf"), global_max, 0.0)
-        block_mass = stored_mass * tl.exp(block_max_v - safe_global_max)
-        block_mass = tl.where(valid_block_mask & is_random, block_mass, 0.0)
-        total_mass = tl.sum(block_mass, axis=0)
-        has_total_mass = total_mass > 0.0
-
         seed = tl.load(seeds_ptr + req_state_idx, mask=is_valid_req & is_random, other=0)
         position = tl.load(pos_ptr + token_idx).to(tl.int32)
-        if IS_DRAFTING:
-            DRAFT_NOISE_SALT: tl.constexpr = 1 << 30
-            position += DRAFT_NOISE_SALT
-            # The dispatch binds the draft step only when the logits cache is
-            # present, mirroring the two-kernel path's draft_step_ptr.
-            if logits_cache_col_ptr is not None:
-                step = tl.load(logits_cache_col_ptr + token_idx) if PER_TOKEN_COL else tl.load(logits_cache_col_ptr)
-                seed = spec_step_seed(seed, step)
-        uniform = tl.max(
-            tl.rand(tl.randint(seed, position), tl.arange(0, 1)).to(tl.float32),
-            axis=0,
-        )
-        threshold = uniform * total_mass
-
-        block_prefix = tl.cumsum(block_mass, axis=0)
-        candidate_blocks = tl.where(
-            (block_prefix > threshold) & valid_block_mask & has_total_mass,
+        # The dispatch binds logits_cache_col_ptr only when the logits cache is
+        # present, mirroring the two-kernel path's draft_step_ptr.
+        selected_block, block_threshold, safe_global_max, has_total_mass = _select_coarse_block(
+            block_max_v,
+            stored_mass,
             block_ids,
-            NUM_BLOCKS,
+            valid_block_mask,
+            is_random,
+            seed,
+            position,
+            logits_cache_col_ptr,
+            token_idx,
+            NUM_BLOCKS=NUM_BLOCKS,
+            IS_DRAFTING=IS_DRAFTING,
+            PER_TOKEN_COL=PER_TOKEN_COL,
         )
-        # Same last-positive-mass fallback as the two-kernel path: FP32 residual
-        # rounding can erase the final strict crossing when uniform ~ 1.
-        min_cand_block = tl.min(candidate_blocks, axis=0)
-        fallback_block = tl.max(
-            tl.where(valid_block_mask & (block_mass > 0.0), block_ids, 0),
-            axis=0,
-        )
-        selected_block = tl.where(min_cand_block < NUM_BLOCKS, min_cand_block, fallback_block)
-        prefix_before_block = tl.sum(
-            tl.where(valid_block_mask & (block_ids < selected_block), block_mass, 0.0),
-            axis=0,
-        )
-        block_threshold = tl.maximum(threshold - prefix_before_block, 0.0)
 
         stored_fine_mass = tl.sum(
             tl.where(block_ids[:, None] == selected_block, fine_mass_v, 0.0),
             axis=0,
         )
         selected_block_max = tl.sum(tl.where(block_ids == selected_block, block_max_v, 0.0), axis=0)
-        block_scale = tl.exp(selected_block_max - safe_global_max)
-        fine_mass_values = tl.where(
-            is_random & has_total_mass,
-            stored_fine_mass * block_scale,
-            0.0,
+        selected_fine_block, token_threshold = _select_fine_block(
+            stored_fine_mass,
+            selected_block_max,
+            safe_global_max,
+            block_threshold,
+            is_random,
+            has_total_mass,
+            NUM_FINE_BLOCKS=NUM_FINE_BLOCKS,
         )
-        fine_prefix = tl.cumsum(fine_mass_values, axis=0)
-        candidate_fine_blocks = tl.where(
-            (fine_prefix > block_threshold) & is_random & has_total_mass,
-            fine_block_ids,
-            NUM_FINE_BLOCKS,
-        )
-        min_cand_fine = tl.min(candidate_fine_blocks, axis=0)
-        fallback_fine = tl.max(tl.where(fine_mass_values > 0.0, fine_block_ids, 0), axis=0)
-        selected_fine_block = tl.where(min_cand_fine < NUM_FINE_BLOCKS, min_cand_fine, fallback_fine)
-        prefix_before_fine = tl.sum(
-            tl.where(fine_block_ids < selected_fine_block, fine_mass_values, 0.0),
-            axis=0,
-        )
-        token_threshold = tl.maximum(block_threshold - prefix_before_fine, 0.0)
 
         fine_offsets = tl.arange(0, FINE_BLOCK_SIZE)
         fine_base = selected_block * COARSE_BLOCK_SIZE + selected_fine_block * FINE_BLOCK_SIZE
@@ -553,49 +650,23 @@ def _fused_sample_kernel(
         logits = tl.load(
             logits_ptr + token_idx * logits_stride + token_ids, mask=active_token_mask, other=float("-inf")
         ).to(tl.float32)
-        if APPLY_TEMPERATURE:
-            safe_temp = tl.where(is_random, temp, 1.0)
-            logits = logits / safe_temp
-
-        token_mass = tl.where(
+        sampled_token = _select_token_from_fine_logits(
+            logits,
+            fine_base,
+            fine_offsets,
+            token_mask,
             active_token_mask,
-            tl.exp(logits - safe_global_max),
-            0.0,
+            temp,
+            is_random,
+            has_total_mass,
+            safe_global_max,
+            token_threshold,
+            greedy_token,
+            vocab_size,
+            NUM_SUB_BLOCKS=NUM_SUB_BLOCKS,
+            SUB_BLOCK_SIZE=SUB_BLOCK_SIZE,
+            APPLY_TEMPERATURE=APPLY_TEMPERATURE,
         )
-        fallback_offset = tl.max(
-            tl.where(token_mask & (token_mass > 0.0), fine_offsets, 0),
-            axis=0,
-        )
-        # Two-level crossing search; see NUM_SUB_BLOCKS. FP32 residual
-        # rounding can erase the final strict lane crossing when uniform ~ 1;
-        # the lane-level fallback below then returns the last positive-mass
-        # offset instead of an out-of-vocabulary id such as 7 * 128 + 128.
-        mass_2d = tl.reshape(token_mass, (NUM_SUB_BLOCKS, SUB_BLOCK_SIZE))
-        sub_mass = tl.sum(mass_2d, axis=1)
-        sub_ids = tl.arange(0, NUM_SUB_BLOCKS)
-        sub_prefix = tl.cumsum(sub_mass, axis=0)
-        candidate_sub = tl.where(sub_prefix > token_threshold, sub_ids, NUM_SUB_BLOCKS)
-        selected_sub = tl.minimum(tl.min(candidate_sub, axis=0), NUM_SUB_BLOCKS - 1)
-        prefix_before_sub = tl.sum(tl.where(sub_ids < selected_sub, sub_mass, 0.0), axis=0)
-        sub_threshold = tl.maximum(token_threshold - prefix_before_sub, 0.0)
-        sub_token_mass = tl.sum(tl.where(sub_ids[:, None] == selected_sub, mass_2d, 0.0), axis=0)
-        sub_lane_prefix = tl.cumsum(sub_token_mass, axis=0)
-        lane_ids = tl.arange(0, SUB_BLOCK_SIZE)
-        selected_lane = tl.min(
-            tl.where(sub_lane_prefix > sub_threshold, lane_ids, SUB_BLOCK_SIZE),
-            axis=0,
-        )
-        # The fallback test stays at lane level, as in the original flat
-        # scan: a sub-block-level test would miss the case where the winning
-        # sub-block has no strict lane crossing.
-        selected_offset = tl.where(
-            selected_lane < SUB_BLOCK_SIZE,
-            selected_sub * SUB_BLOCK_SIZE + selected_lane,
-            fallback_offset,
-        )
-        categorical_token = tl.minimum(fine_base + selected_offset, vocab_size - 1)
-        categorical_token = tl.where(has_total_mass, categorical_token, greedy_token)
-        sampled_token = tl.where(is_random, categorical_token, greedy_token)
         tl.store(sampled_ptr + token_idx, sampled_token)
 
 

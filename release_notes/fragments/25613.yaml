@@ -1,0 +1,8 @@
+pr: 25613
+entries:
+  - category: performance
+    text: >-
+      DSpark probabilistic drafting on Ascend now avoids allocating a temporary
+      full-vocabulary tensor at each step via dedicated fused Markov sampling
+      and Ascend 950 TileLang Cube/Vector preparation operators. No
+      configuration change is required.
