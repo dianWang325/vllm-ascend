@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 import torch
 from vllm.model_executor.models.qwen3_dspark import DSparkMarkovHead
 
+from vllm_ascend.ops.tilelang.dspark_markov_sampling import DSparkTileLangMarkovSampler
 from vllm_ascend.ops.triton.sample.dspark_sample import dspark_sample
 
 if TYPE_CHECKING:
@@ -15,10 +16,12 @@ class DSparkSamplingMixin:
     """Model hook for full-vocabulary Markov sampling on Ascend."""
 
     _markov_embeds: torch.Tensor | None = None
+    _tilelang_sampler: DSparkTileLangMarkovSampler | None = None
 
     def init_markov_sampling(self, spec: "DSparkSpeculator") -> None:
         """Reserve embedding storage for full-vocabulary probabilistic drafting."""
         self._markov_embeds = None
+        self._tilelang_sampler = None
         head = getattr(getattr(self, "model", None), "markov_head", None)
         # A custom head may do more than a direct lookup in markov_w1.
         if (
@@ -53,6 +56,7 @@ class DSparkSamplingMixin:
         self._markov_embeds = w1.new_empty(spec.max_num_reqs, slots, w1.shape[1]).expand(
             -1, spec.num_speculative_steps, -1
         )
+        self._tilelang_sampler = DSparkTileLangMarkovSampler.from_model(self, spec, head, self._output_transform)
 
     def sample_markov_chain(
         self,
@@ -70,12 +74,34 @@ class DSparkSamplingMixin:
         if self._markov_embeds is None or vocab != spec.vocab_size:
             return None
 
-        w1 = self.model.markov_head.markov_w1.weight
+        assert spec.draft_logits is not None
+        head = self.model.markov_head
+        w1 = head.markov_w1.weight
         embeds = self._markov_embeds[:rows]
+        # The persistent kernel gathers anchors and advances all steps on device.
+        # A declined launch leaves the buffers untouched for the Triton loop.
+        if self._tilelang_sampler is not None and self._tilelang_sampler.sample_chain(
+            prev=prev,
+            prev_indices=prev_indices,
+            embed_storage=embeds,
+            w1=w1,
+            w2=head.markov_w2.weight,
+            base_logits=base_logits,
+            idx_mapping=idx_map,
+            temperature=spec.temperature,
+            seeds=spec.seeds,
+            sample_pos=sample_pos,
+            step_cols=spec._step_cols,
+            logits_cache=spec.draft_logits.values,
+            out_tokens=out_tokens,
+            save_embeds=spec.use_confidence_head,
+        ):
+            # Even without confidence scoring, None would request upstream fallback.
+            return embeds
+
         anchors = prev if prev_indices is None else prev[prev_indices]
         torch.index_select(w1, 0, anchors, out=embeds[:, 0])
         scatter_dtype = spec._draft_scatter_buf.dtype if spec._draft_scatter_buf is not None else None
-        assert spec.draft_logits is not None
         for i in range(steps):
             bias = self.markov_bias(embeds[:, i])
             next_embed = embeds[:, i + 1] if i + 1 < steps else None
